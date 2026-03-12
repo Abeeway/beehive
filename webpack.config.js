@@ -13,6 +13,14 @@ export default {
     // clean: true,
   },
   mode: 'production',
+  devServer: {
+    setupMiddlewares: (middlewares, devServer) => {
+      devServer.app.get('/beehive/versions.json', (_req, res) => {
+        res.sendFile(path.resolve(__dirname, 'versions.json'));
+      });
+      return middlewares;
+    },
+  },
   module: {
     rules: [
       {
