@@ -11,6 +11,6 @@ npm install
 npm run build
 ```
 
-## Try and test locally
+## Develop locally
 
 `npm run dev`
