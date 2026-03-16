@@ -1,6 +1,11 @@
-- Move all globals out of inline HTML into a single app state/module, and pass dependencies into feature modules instead of reading ambient globals.
-- Add a small UI layer that centralizes button visibility/disabled states so BLE/USB code only reports state transitions like connected, cliOpen, busy.
-- Extract shared protocol operations: notification session, config read/write, CLI session, file picker/save helpers.
+- Move all globals out of inline HTML into a single app state/module,
+  and pass dependencies into feature modules instead of reading ambient globals.
+- Add a small UI layer that centralizes button visibility/disabled states 
+  so BLE/USB code only reports state transitions like connected, cliOpen, busy.
+- Extract shared protocol operations: notification session, config read/write, 
+  CLI session, file picker/save helpers.
 - Add try/finally cleanup around every notification-based operation.
-- Add TypeScript before any framework. This code has many stateful async edges; types will pay off immediately.
-- Replace webpack with Vite unless there is a strong reason to keep webpack. This app is a better fit for a lighter toolchain.
+- Add TypeScript before any framework. This code has many stateful async edges; 
+  types will pay off immediately.
+- Replace webpack with Vite unless there is a strong reason to keep webpack. 
+  This app is a better fit for a lighter toolchain.
