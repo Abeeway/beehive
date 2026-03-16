@@ -9,3 +9,4 @@
   types will pay off immediately.
 - Replace webpack with Vite unless there is a strong reason to keep webpack. 
   This app is a better fit for a lighter toolchain.
+  
