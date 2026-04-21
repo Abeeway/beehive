@@ -643,6 +643,11 @@ export const PARAMS_AT3 = [
     ["lr_wifi_min_nb_bssid", 0x0405,"i32"],
     ["lr_wifi_min_rssi", 0x0406,"i32"],
     ["lr_wifi_bssid_mac_type", 0x0407,"i32"],
+    ["lr_rbeacon_type", 0x0408,"i32"],
+    ["lr_rbeacon_sos_period", 0x0409,"i32"],
+    ["lr_rbeacon_motion_period", 0x040a,"i32"],
+    ["lr_rbeacon_static_period", 0x040b,"i32"],
+    ["lr_rbeacon_ranging_timeout", 0x040c,"i32"],
 
     ["ble_scan1_duration", 0x0500,"i32"],
     ["ble_scan1_window", 0x0501,"i32"],
@@ -726,7 +731,8 @@ export const PARAMS_AT3 = [
     ["cell_apn_user_id", 0x0a17, "string"],     
     ["cell_apn_user_pwd", 0x0a18, "string"],
     ["cell_apn_auth_protocol", 0x0a19, "i32"],
-    ["cell_fuota_server_ip_url_addr", 0x0a1a, "string"],   
+    ["cell_fuota_server_ip_url_addr", 0x0a1a, "string"],
+    ["cell_restricted_plmns ", 0x0a1b, "string"],
     
     ["ble_cnx_tx_power", 0x0b00,"i32"],
     ["ble_cnx_adv_duration", 0x0b01,"i32"],
