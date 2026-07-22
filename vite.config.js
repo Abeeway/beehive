@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite';
 
 export default defineConfig({
-  base: '/beehive-rc/',
+  base: '/beehive/',
   root: 'src',
   publicDir: '../public',
   build: {
