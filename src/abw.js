@@ -732,7 +732,8 @@ export const PARAMS_AT3 = [
     ["cell_apn_user_pwd", 0x0a18, "string"],
     ["cell_apn_auth_protocol", 0x0a19, "i32"],
     ["cell_fuota_server_ip_url_addr", 0x0a1a, "string"],
-    ["cell_restricted_plmns ", 0x0a1b, "string"],
+    ["cell_restricted_plmns", 0x0a1b, "string"],
+    ["cell_lpm_recovery_timeout", 0x0a1c, "i32"],
     
     ["ble_cnx_tx_power", 0x0b00,"i32"],
     ["ble_cnx_adv_duration", 0x0b01,"i32"],
@@ -742,7 +743,8 @@ export const PARAMS_AT3 = [
     ["ble_beacon_identifier", 0x0b05,"array"],
     ["ble_beacon_fast_adv_interval", 0x0b06,"i32"],
     ["ble_beacon_slow_adv_interval", 0x0b07,"i32"],
-
+    ["ble_scan_presence_period", 0x0b08,"i32"],
+    ["ble_scan_presence_max_time", 0x0b09,"i32"],
     
     ["nmeta_dataperiod"         , 0x0c00, "i32"],
     ["sensor0_meas_nsampling"   , 0x0c01, "i32"],

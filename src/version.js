@@ -1,1 +1,1 @@
-export const FW_VERSION = 'AT3v1.5';
+export const FW_VERSION = 'AT3v1.6';
