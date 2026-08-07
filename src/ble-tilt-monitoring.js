@@ -1,7 +1,8 @@
 import * as abw from './abw.js';
-import {log, setBLESpeed, createStreamFromEvents} from './main.js';
-import {calculateTheta, calculateLocalPhi, calculateTiltX, calculateTiltZ} from './abeeway-decoder.js'; 
+import {log, setBLESpeed, createStreamFromEvents} from './ble-connection-mgmt.js';
+import {calculateTheta, calculateLocalPhi, calculateTiltX, calculateTiltZ} from './tilt-decoder.js';
 
+// Tilt monitoring through the Bluetooth configuration characteristic.
 
 export async function onTiltMonitoringButtonClick() {
 

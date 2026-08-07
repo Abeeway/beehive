@@ -43,6 +43,11 @@ body {
   cursor: pointer;
 }
 
+.configuration-export-warning {
+  color: #9b4d00;
+  font-weight: bold;
+}
+
 
 
 

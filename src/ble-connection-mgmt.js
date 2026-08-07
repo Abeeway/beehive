@@ -1,6 +1,15 @@
 import * as abw from './abw.js';
-import { onStopCliButtonClick } from './cli.js';
+import {
+    cleanupBleCliAfterDisconnect,
+    hasActiveBleCliSession,
+    onBleStopCliButtonClick,
+} from './ble-cli.js';
+import { disconnectGattDevice } from './bluetooth-disconnect.js';
+import { canForgetBluetoothDevice } from './browser-capabilities.js';
+import { ConnectionState, getConnectionStateController } from './connection-state.js';
+import { isTiltPolling, stopTiltPolling } from './tilt-polling.js';
 
+// Web Bluetooth connection lifecycle and shared terminal logging.
 
 export function log(line) {
     log_div.append(line + '\n');
@@ -51,24 +60,12 @@ export async function onRequestBluetoothDeviceButtonClick() {
         gblDevice = await navigator.bluetooth.requestDevice(options);
 
         gblDevice.addEventListener('gattserverdisconnected', onDisconnected);
+        getConnectionStateController().transition(ConnectionState.BLE_SELECTED, {
+            deviceName: gblDevice.name,
+        });
 
-        device_name_span.textContent = gblDevice.name;
-        connection_status_span.textContent = '- Connecting...';
-
-        forget_bluetooth_device_button.style.display = 'inline-block';
-        connect_bluetooth_device_button.style.display = 'none';
-        disconnect_bluetooth_device_button.style.display = 'none';
-        refresh_connection_status_button.style.display = 'none';
-    
-        bluetooth_services_div.style.display = 'none';
         command_input.style.display = "none";
         stop_cli_button.style.display = "none";
-
-        request_bluetooth_device_button.style.display = "none";
-        usb_connect_device_button.style.display = "none";
-        usb_disconnect_device_button.style.display = "none";
-        // usb_import_config_button.style.display = "none";
-        // usb_export_config_button.style.display = "none";
         
        
 
@@ -86,34 +83,52 @@ export async function onRequestBluetoothDeviceButtonClick() {
 }
 
 export async function onForgetBluetoothDeviceButtonClick() {
+    const device = gblDevice;
+    let permissionRevoked = false;
+
     try {
 
         loader_div.style.display = 'block';
-        log(`Forgetting ${gblDevice.name} Bluetooth device...`);
+        log(`Forgetting ${device.name} Bluetooth device...`);
 
-        await onDisconnectBluetoothDeviceButtonClick()
-        
-        await gblDevice.forget();
+        await onDisconnectBluetoothDeviceButtonClick();
+        if (device.gatt.connected) throw new Error('The Bluetooth device is still connected.');
 
-        gblDevice = null;
-        gblIsAT2 = false;
-        gblDevEUIHex = '';
-        device_name_span.textContent = '';
+        if (canForgetBluetoothDevice(device)) {
+            try {
+                await device.forget();
+                permissionRevoked = true;
+            } catch (error) {
+                log(`> The browser could not revoke Bluetooth permission: ${error}`);
+            }
+        }
 
-        forget_bluetooth_device_button.style.display = 'none';
-        connect_bluetooth_device_button.style.display = 'none';
-        disconnect_bluetooth_device_button.style.display = 'none';
-        refresh_connection_status_button.style.display = 'none';
-
-        request_bluetooth_device_button.style.display = "inline-block";
-        usb_connect_device_button.style.display = "inline-block";
-
-        log('> Bluetooth device has been forgotten.');
+        if (permissionRevoked) {
+            log('> Bluetooth device has been forgotten.');
+        } else {
+            log('> The device has been removed from the App.');
+            log('> This browser does not support forgetting Bluetooth permission; remove it manually in the browser site settings if needed.');
+        }
         loader_div.style.display = 'none';
 
     }
     catch(error) {
         log('Argh! ' + error);
+        if (device?.gatt?.connected) {
+            log('> The device remains selected so you can retry disconnecting it.');
+        }
+    } finally {
+        if (device?.gatt?.connected) {
+            getConnectionStateController().transition(ConnectionState.BLE_CONNECTED, {
+                deviceName: gblDevEUIHex || device.name,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
+        } else {
+            if (gblDevice === device) gblDevice = null;
+            gblIsAT2 = false;
+            gblDevEUIHex = '';
+            getConnectionStateController().transition(ConnectionState.IDLE);
+        }
         loader_div.style.display = 'none';
     }
 }
@@ -123,7 +138,9 @@ export async function onConnectBluetoothDeviceButtonClick() {
     try {
 
         loader_div.style.display = 'block';
-        connection_status_span.textContent = '- Connecting...';
+        getConnectionStateController().transition(ConnectionState.BLE_CONNECTING, {
+            deviceName: gblDevice.name,
+        });
         log(`Connecting device ${gblDevice.name}...`);
         log('...it may take a while');
         log('...you can speed-up the process by restarting the Smart Badge or applying the magnet on the Compact Tracker');
@@ -131,13 +148,7 @@ export async function onConnectBluetoothDeviceButtonClick() {
 
         if (server.connected) {
 
-            connection_status_span.textContent = '- Connected';
             log(`> Device ${gblDevice.name} has been connected`);
-
-            forget_bluetooth_device_button.style.display = 'inline-block';
-            connect_bluetooth_device_button.style.display = 'none';
-            disconnect_bluetooth_device_button.style.display = 'inline-block';
-            refresh_connection_status_button.style.display = 'inline-block';
 
 
             // Find services
@@ -159,7 +170,6 @@ export async function onConnectBluetoothDeviceButtonClick() {
                 const software_revision = await chr.software_revision.obj.readValue();
                 gblIsAT2 = decoder.decode(software_revision).substring(0, 1) == '2';
                 log('> Detected Hardware Family: ' + (gblIsAT2 ? 'AT2' : 'AT3') );
-                connection_status_span.textContent = `- Connected (${gblIsAT2 ? 'AT2' : 'AT3'})`;
 
                 // gblIsAT2 = true;
                 // log('> Detected Hardware Family: AT2');
@@ -168,7 +178,6 @@ export async function onConnectBluetoothDeviceButtonClick() {
             } else {
                 gblIsAT2 = false;
                 log('> Detected Hardware Family: AT3');
-                connection_status_span.textContent = `- Connected (AT3)`;
             }
 
             // Detect DevEUI
@@ -179,12 +188,10 @@ export async function onConnectBluetoothDeviceButtonClick() {
                 gblDevEUIHex = abw.DEV_EUI_PREFIX_AT3 + gblDevice.name.substring(2);
             }
             log('> Detected DevEUI: ' + gblDevEUIHex);
-            device_name_span.textContent = gblDevEUIHex;
-
-
-            // Show BLE Detvices Buttons
-        
-            bluetooth_services_div.style.display = 'block';
+            getConnectionStateController().transition(ConnectionState.BLE_CONNECTED, {
+                deviceName: gblDevEUIHex,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
 
             if (gblIsAT2) {
 
@@ -204,25 +211,15 @@ export async function onConnectBluetoothDeviceButtonClick() {
             } 
 
             log(abw.CONNECTION_ALERT);
-
-            if (!gblIsAT2)  {
-                log(abw.AT3_LIMITATIONS);
-            }
-        
+       
         } else {
 
             gblIsAT2 = false;
             gblDevEUIHex = '';
 
-            device_name_span.textContent = gblDevice ? gblDevice.name : '';
-            connection_status_span.textContent = '- Not Connected';
-
-            forget_bluetooth_device_button.style.display = 'inline-block';
-            connect_bluetooth_device_button.style.display = 'inline-block';
-            disconnect_bluetooth_device_button.style.display = 'none';
-            refresh_connection_status_button.style.display = 'inline-block';
-        
-            bluetooth_services_div.style.display = 'none';
+            getConnectionStateController().transition(ConnectionState.BLE_SELECTED, {
+                deviceName: gblDevice?.name ?? '',
+            });
             command_input.style.display = "none";
             stop_cli_button.style.display = "none";
 
@@ -236,31 +233,33 @@ export async function onConnectBluetoothDeviceButtonClick() {
     catch(error) {
         log('Argh! ' + error);
         log('Plese try to connect again!');
+        if (gblDevice?.gatt?.connected) gblDevice.gatt.disconnect();
+        if (gblDevice) {
+            getConnectionStateController().transition(ConnectionState.BLE_SELECTED, {
+                deviceName: gblDevice.name,
+            });
+        } else {
+            getConnectionStateController().transition(ConnectionState.IDLE);
+        }
         loader_div.style.display = 'none';
     }
 
 }
 
-function onDisconnected(event) {
-
-    if (gblGetTiltParamsInterval > 0) {
-        clearInterval(gblGetTiltParamsInterval);
-    }
+function showDisconnectedState(device) {
+    void stopTiltPolling().catch((error) => {
+        log(`> Failed to clean up tilt monitoring: ${error}`);
+    });
+    void cleanupBleCliAfterDisconnect().catch((error) => {
+        log(`> Failed to release BLE CLI resources after disconnect: ${error}`);
+    });
 
     gblIsAT2 = false;
     gblDevEUIHex = '';
 
-    device_name_span.textContent = gblDevice ? gblDevice.name : '';
-    connection_status_span.textContent = '- Not Connected';
-
-    log(`EVENT: Device ${gblDevice.name} has been disconnected`);
-
-    forget_bluetooth_device_button.style.display = 'inline-block';
-    connect_bluetooth_device_button.style.display = 'inline-block';
-    disconnect_bluetooth_device_button.style.display = 'none';
-    refresh_connection_status_button.style.display = 'inline-block';
-
-    bluetooth_services_div.style.display = 'none';
+    getConnectionStateController().transition(ConnectionState.BLE_SELECTED, {
+        deviceName: device?.name ?? '',
+    });
 
     command_input.style.display = "none";
     stop_cli_button.style.display = "none";
@@ -270,25 +269,55 @@ function onDisconnected(event) {
 
 }
 
+function onDisconnected(event) {
+    const disconnectedDevice = event.target;
+
+    // A delayed event from a device that has already been forgotten must not
+    // restore stale device information in the UI.
+    if (!gblDevice || disconnectedDevice !== gblDevice) return;
+
+    showDisconnectedState(disconnectedDevice);
+    log(`EVENT: Device ${disconnectedDevice.name} has been disconnected`);
+
+}
+
 export async function onDisconnectBluetoothDeviceButtonClick() {
+    const device = gblDevice;
+    if (!device?.gatt?.connected) {
+        showDisconnectedState(device);
+        return;
+    }
 
     try {
-
-
-
-        await onStopCliButtonClick();
-
-
+        getConnectionStateController().transition(ConnectionState.BLE_DISCONNECTING, {
+            deviceName: device.name,
+        });
 
         loader_div.style.display = 'block';
-
-        connection_status_span.textContent = '- Disconnecting...';
-
-        log(`Disconnecting device ${gblDevice.name}...`);
-        await gblDevice.gatt.disconnect();
+        log(`Disconnecting device ${device.name}...`);
+        await disconnectGattDevice(device, {
+            beforeDisconnect: async () => {
+                if (hasActiveBleCliSession() || isTiltPolling()) {
+                    await onBleStopCliButtonClick();
+                }
+            },
+            onBeforeDisconnectError: (error) => {
+                log(`> BLE session cleanup warning: ${error}`);
+            },
+        });
+        showDisconnectedState(device);
 
     } catch(error) {
-        log('Argh! ' + error);
+        if (device.gatt.connected) {
+            getConnectionStateController().transition(ConnectionState.BLE_CONNECTED, {
+                deviceName: gblDevEUIHex || device.name,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
+        } else {
+            showDisconnectedState(device);
+        }
+        throw error;
+    } finally {
         loader_div.style.display = 'none';
     }
 
@@ -309,14 +338,6 @@ export async function onRefreshConnectionStatusButtonClick() {
             await setBLESpeed(abw.WR_VERY_FAST_CONN);
             
 
-            connection_status_span.textContent = '- Connected';
-
-            forget_bluetooth_device_button.style.display = 'inline-block';
-            connect_bluetooth_device_button.style.display = 'none';
-            disconnect_bluetooth_device_button.style.display = 'inline-block';
-            refresh_connection_status_button.style.display = 'inline-block';
-
-
             // Detect HW Family
 
             const decoder = new TextDecoder('utf-8');
@@ -324,7 +345,6 @@ export async function onRefreshConnectionStatusButtonClick() {
             const software_revision = await chr.software_revision.obj.readValue();
             gblIsAT2 = decoder.decode(software_revision).substring(0, 1) == '2';
             log('> Detected Hardware Family: ' + (gblIsAT2 ? 'AT2' : 'AT3') );
-            connection_status_span.textContent = `- Connected (${gblIsAT2 ? 'AT2' : 'AT3'})`;
 
             if (gblDevice.name.substring(0,3) == 'ABW') {
 
@@ -333,7 +353,6 @@ export async function onRefreshConnectionStatusButtonClick() {
                 const software_revision = await chr.software_revision.obj.readValue();
                 gblIsAT2 = decoder.decode(software_revision).substring(0, 1) == '2';
                 log('> Detected Hardware Family: ' + (gblIsAT2 ? 'AT2' : 'AT3') );
-                connection_status_span.textContent = `- Connected (${gblIsAT2 ? 'AT2' : 'AT3'})`;
                 
                 // gblIsAT2 = true;
                 // log('> Detected Hardware Family: AT2');
@@ -342,7 +361,6 @@ export async function onRefreshConnectionStatusButtonClick() {
             } else {
                 gblIsAT2 = false;
                 log('> Detected Hardware Family: AT3');
-                connection_status_span.textContent = `- Connected (AT3)`;
             }
 
 
@@ -354,12 +372,10 @@ export async function onRefreshConnectionStatusButtonClick() {
                 gblDevEUIHex = abw.DEV_EUI_PREFIX_AT3 + gblDevice.name.substring(2);
             }
             log('> Detected DevEUI: ' + gblDevEUIHex);
-            device_name_span.textContent = gblDevEUIHex;
-
-
-            // Show BLE Devices Buttons
-        
-            bluetooth_services_div.style.display = 'block';
+            getConnectionStateController().transition(ConnectionState.BLE_CONNECTED, {
+                deviceName: gblDevEUIHex,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
 
             log(`> Device ${gblDevice.name} is connected`);
         
@@ -368,15 +384,9 @@ export async function onRefreshConnectionStatusButtonClick() {
             gblIsAT2 = false;
             gblDevEUIHex = '';
 
-            device_name_span.textContent = gblDevice ? gblDevice.name : '';
-            connection_status_span.textContent = '- Not Connected';
-
-            forget_bluetooth_device_button.style.display = 'inline-block';
-            connect_bluetooth_device_button.style.display = 'inline-block';
-            disconnect_bluetooth_device_button.style.display = 'none';
-            refresh_connection_status_button.style.display = 'inline-block';
-        
-            bluetooth_services_div.style.display = 'none';
+            getConnectionStateController().transition(ConnectionState.BLE_SELECTED, {
+                deviceName: gblDevice?.name ?? '',
+            });
             command_input.style.display = "none";
             stop_cli_button.style.display = "none";
 
@@ -422,13 +432,16 @@ export async function setBLESpeed(speed) {
 }
 
 export function createStreamFromEvents(target, eventName) {
+    let listener;
     return new ReadableStream({
         start(controller) {
-            target.addEventListener(eventName, (event) => {
+            listener = (event) => {
                 controller.enqueue(event.target.value);
-            });
+            };
+            target.addEventListener(eventName, listener);
         },
         cancel() {
+            target.removeEventListener(eventName, listener);
             console.log(`The Event Stream of '${eventName}' events has been canceled`);
         },
     });

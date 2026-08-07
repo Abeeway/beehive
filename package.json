@@ -4,7 +4,13 @@
   "description": "",
   "private": "true",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "vitest run --config vitest.config.js",
+    "test:watch": "vitest --config vitest.config.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write README.md package.json vite.config.js vitest.config.js eslint.config.js src/async-event-handler.js src/ble-operation-controller.js src/bluetooth-disconnect.js src/browser-capabilities.js src/connection-state.js src/device-timeout.js src/firmware-file.js src/serial-command-framing.js src/serial-errors.js src/serial-read-loop.js src/sequential-poller.js src/usb-cli-lifecycle.js src/usb-device-identity.js src/ble-cli-session.js src/ble-device-cli-session.js src/ble-tilt-session.js src/tilt-polling.js src/tilt-response.js src/configuration test",
+    "format:check": "prettier --check README.md package.json vite.config.js vitest.config.js eslint.config.js src/async-event-handler.js src/ble-operation-controller.js src/bluetooth-disconnect.js src/browser-capabilities.js src/connection-state.js src/device-timeout.js src/firmware-file.js src/serial-command-framing.js src/serial-errors.js src/serial-read-loop.js src/sequential-poller.js src/usb-cli-lifecycle.js src/usb-device-identity.js src/ble-cli-session.js src/ble-device-cli-session.js src/ble-tilt-session.js src/tilt-polling.js src/tilt-response.js src/configuration test",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test && npm run build",
     "build": "vite build",
     "dev": "vite"
   },
@@ -21,6 +27,12 @@
   },
   "homepage": "https://github.com/norbertherbert/beehive#readme",
   "devDependencies": {
-    "vite": "^8.0.9"
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.8.0",
+    "globals": "^17.9.0",
+    "prettier": "^3.9.6",
+    "typescript": "^6.0.2",
+    "vite": "^8.0.9",
+    "vitest": "^4.1.10"
   }
 }

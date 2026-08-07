@@ -1,6 +1,7 @@
 import * as abw from './abw.js';
-import { log, setBLESpeed } from './connection-mgmt.js';
+import { log, setBLESpeed } from './ble-connection-mgmt.js';
 
+// Reads standard device-information characteristics over Web Bluetooth.
 
 export async function onGetBluetoothDeviceInfoButtonClick() {
 
@@ -30,7 +31,7 @@ export async function onGetBluetoothDeviceInfoButtonClick() {
         log(`Getting TX Power from device ${gblDevEUIHex}...`);
         const chr_tx_power_level = abw.services.tx_power.chars.tx_power_level.obj;
         const tx_power_level = await chr_tx_power_level.readValue();
-        log('> TX Power Level: ' + tx_power_level.getUint8(0));
+        log('> TX Power Level: ' + decodeTxPowerLevel(tx_power_level));
 
         
         log(`Getting Battery Information from device ${gblDevEUIHex}...`);
@@ -57,7 +58,7 @@ export async function onGetBluetoothDeviceInfoButtonClick() {
         log(`Getting Environmental Sensing Data from device ${gblDevEUIHex}...`);
         const chr_temperature_celsius = abw.services.environmental_sensing.chars.temperature_celsius.obj;
         const temperature_celsius = await chr_temperature_celsius.readValue();
-        const t = ((temperature_celsius.getUint8(0)<<0) + (temperature_celsius.getUint8(1)<<8)) / 10;
+        const t = decodeTemperatureCelsius(temperature_celsius);
         log(`> Temperature: ${t} C`);
         // await setBLESpeed(abw.WR_FAST_CONN);
         loader_div.style.display = 'none';
@@ -72,4 +73,14 @@ export async function onGetBluetoothDeviceInfoButtonClick() {
         loader_div.style.display = 'none';
     }
 
+}
+
+/** @param {DataView} value */
+export function decodeTxPowerLevel(value) {
+    return value.getInt8(0);
+}
+
+/** @param {DataView} value */
+export function decodeTemperatureCelsius(value) {
+    return value.getInt16(0, true) / 10;
 }

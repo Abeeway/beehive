@@ -1,27 +1,115 @@
-import { DEV_EUI_PREFIX_AT2 } from './abw.js';
-import { log, streamLog, sleep } from './connection-mgmt.js';
-import { addToCmdHistory, onBleCliCmdKeypressEvent, onStopCliButtonClick } from './cli.js';
+import { createAsyncEventHandler } from './async-event-handler.js';
+import { hasWebSerial } from './browser-capabilities.js';
+import { log, streamLog } from './ble-connection-mgmt.js';
+import { addToCmdHistory, onBleCliCmdKeypressEvent, onBleStopCliButtonClick } from './ble-cli.js';
+import { ConnectionState, getConnectionStateController } from './connection-state.js';
+import { isDeviceTimeoutError, withDeviceTimeout } from './device-timeout.js';
+import { formatSerialConnectionError } from './serial-errors.js';
+import {
+    LOGIN_PROMPT,
+    STARTUP_PROMPT,
+    SUPER_PROMPT,
+    USER_PROMPT,
+    extractCliCommandResponse,
+    findCliPrompt,
+} from './serial-command-framing.js';
+import { createSerialReadLoopController } from './serial-read-loop.js';
+import {
+    settleSerialStreamCompletion,
+    startUsbCliTransaction,
+} from './usb-cli-lifecycle.js';
+import { readUsbDevEui } from './usb-device-identity.js';
 
 
-let port, readLoopClosed, readableStreamClosed, keepReading;
+let port, readableStreamClosed;
+let connectionInProgress = false;
+let disconnectionPromise = null;
+let serialInputBuffer = '';
 
 export let writer, reader;
+
+const serialReadLoop = createSerialReadLoopController({
+    read: async () => {
+        if (serialInputBuffer) {
+            const value = serialInputBuffer;
+            serialInputBuffer = '';
+            return { value, done: false };
+        }
+        if (!reader) return { done: true };
+        return reader.read();
+    },
+    wake: async () => {
+        if (writer) await writer.write(new TextEncoder().encode('\r\n'));
+    },
+    cancel: async () => {
+        if (reader) await reader.cancel().catch(() => {});
+    },
+    onData: (value) => streamLog(value, false),
+    onError: (error) => console.error('Read error:', error),
+    onClose: () => log('\nCLI read loop ended'),
+    onTerminated: (details) => {
+        if (!details.expected) handleUnexpectedReadLoopTermination(details);
+    },
+    isStopBoundary: (response) => detectCliPrompt(response) !== undefined,
+    stopOperation: 'USB CLI prompt while stopping the terminal',
+});
+
+const handleUnexpectedDisconnect = createAsyncEventHandler(
+    () => teardownUsbConnection(true),
+    (error) => recoverUnexpectedUsbTeardown('physical disconnect', error),
+);
+
+const handleUnexpectedReadLoopTermination = createAsyncEventHandler(
+    async ({ error }) => {
+        log(error
+            ? `USB CLI read loop failed: ${error}`
+            : 'USB CLI read stream closed unexpectedly.');
+        await teardownUsbConnection(true);
+    },
+    (error) => recoverUnexpectedUsbTeardown('read-loop termination', error),
+);
+
+function recoverUnexpectedUsbTeardown(context, error) {
+    log(`USB cleanup failed after unexpected ${context}: ${error}`);
+    // A failed USB stream cannot be reused. Drop stale references even if one
+    // of the normal teardown steps failed.
+    port = null;
+    reader = null;
+    writer = null;
+    readableStreamClosed = null;
+    serialInputBuffer = '';
+    resetUI();
+}
 
 
 export async function onUsbConnectDeviceButtonClick() {
 
-    if ('serial' in navigator) {
+    if (hasWebSerial(navigator)) {
+        if (connectionInProgress) {
+            log('A USB connection attempt is already in progress.');
+            return;
+        }
+        connectionInProgress = true;
+        serialInputBuffer = '';
+        getConnectionStateController().transition(ConnectionState.USB_CONNECTING);
         try {
             
             // if (writer && writer) {
 
             // } else {           
                 port = await navigator.serial.requestPort();
+                const portInfo = port.getInfo();
+                log(`Opening USB serial port (VID: ${formatUsbId(portInfo.usbVendorId)}, PID: ${formatUsbId(portInfo.usbProductId)})...`);
                 await port.open({ baudRate: 57600 });
                 port.addEventListener('disconnect', handleUnexpectedDisconnect);
 
                 const textDecoder = new TextDecoderStream();
-                readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+                // Observe pipe failures immediately. Waiting to attach a catch
+                // during teardown allows Chrome to report an early rejection
+                // as `Uncaught (in promise) undefined`.
+                readableStreamClosed = settleSerialStreamCompletion(
+                    port.readable.pipeTo(textDecoder.writable),
+                );
                 reader = textDecoder.readable.getReader();
                 writer = port.writable.getWriter();
             // }
@@ -30,16 +118,17 @@ export async function onUsbConnectDeviceButtonClick() {
             gblDevEUIHex = await getDevEUI();
             gblIsAT2 = await isAT2();
 
-            device_name_span.textContent = gblDevEUIHex;
-            connection_status_span.textContent = `- Connected (${gblIsAT2 ? 'AT2' : 'AT3'})`;
-            request_bluetooth_device_button.style.display = "none";
-            usb_connect_device_button.style.display = "none";
-            usb_disconnect_device_button.style.display = "inline-block";
-            usb_services_div.style.display = "inline-block";
+            getConnectionStateController().transition(ConnectionState.USB_CONNECTED, {
+                deviceName: gblDevEUIHex,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
 
         } catch (e) {
-            log(`Error: ${e.message}`);
+            log(formatSerialConnectionError(e));
+            await cleanupFailedConnection();
             resetUI();
+        } finally {
+            connectionInProgress = false;
         }
     } else {
         log('Web Serial API not supported.');
@@ -47,38 +136,82 @@ export async function onUsbConnectDeviceButtonClick() {
 
 }
 
-export async function onUsbDisconnectDeviceButtonClick() {
-    handleDisconnect()
+function formatUsbId(id) {
+    return id === undefined ? 'unknown' : `0x${id.toString(16).padStart(4, '0')}`;
 }
 
-async function handleUnexpectedDisconnect() {
-    
-    resetUI();
-    log('\nUnexpected disconnect of USB Device');
-    keepReading = false;
-    // reader.cancel();
-    await readLoopClosed;
-    await readableStreamClosed.catch(() => { /* Ignore the error */ });
-    if (writer) { writer.releaseLock(); }
+async function cleanupFailedConnection() {
+    port?.removeEventListener('disconnect', handleUnexpectedDisconnect);
+    if (reader) {
+        await reader.cancel().catch(() => {});
+        await readableStreamClosed;
+        try { reader.releaseLock(); } catch { /* The stream may already be closed. */ }
+    }
+    if (writer) {
+        try { writer.releaseLock(); } catch { /* The stream may already be closed. */ }
+    }
     reader = null;
-    writer = null;    
-    await port.close();
-    log('USB Port Closed')
-    // resetUI();
+    writer = null;
+    readableStreamClosed = null;
+    serialInputBuffer = '';
+    if (port?.readable || port?.writable) await port.close().catch(() => {});
+    port = null;
+}
 
+export async function onUsbDisconnectDeviceButtonClick() {
+    await handleDisconnect();
 }
 
 async function handleDisconnect() {
+    await teardownUsbConnection(false);
+}
 
-    keepReading = false;
-    reader.cancel();
-    await readLoopClosed;
-    await readableStreamClosed.catch(() => { /* Ignore the error */ });
-    writer.releaseLock();
+function teardownUsbConnection(unexpected) {
+    if (disconnectionPromise) return disconnectionPromise;
+
+    disconnectionPromise = performUsbTeardown(unexpected).finally(() => {
+        disconnectionPromise = null;
+    });
+    return disconnectionPromise;
+}
+
+async function performUsbTeardown(unexpected) {
+    const closingPort = port;
+
+    if (!closingPort) {
+        serialInputBuffer = '';
+        resetUI();
+        return;
+    }
+
+    closingPort.removeEventListener('disconnect', handleUnexpectedDisconnect);
+    if (unexpected) log('\nUnexpected disconnect of USB Device');
+
+    await serialReadLoop.stop({ cancelPendingRead: true });
+    if (reader) await reader.cancel().catch(() => {});
+    await readableStreamClosed;
+    readableStreamClosed = null;
+    serialInputBuffer = '';
+
+    if (reader) {
+        try { reader.releaseLock(); } catch { /* The stream may already be closed. */ }
+    }
+    if (writer) {
+        try { writer.releaseLock(); } catch { /* The stream may already be closed. */ }
+    }
     reader = null;
-    writer = null;    
-    await port.close();
-    log('\nUSB Port Closed')
+    writer = null;
+
+    // Chrome sets readable and writable to null after a physical disconnect.
+    // Calling close() in that state throws InvalidStateError.
+    if (closingPort.readable || closingPort.writable) {
+        await closingPort.close().catch(error => {
+            if (error?.name !== 'InvalidStateError') throw error;
+        });
+    }
+    if (port === closingPort) port = null;
+
+    log('\nUSB Port Closed');
     resetUI();
 }
 
@@ -90,83 +223,101 @@ function resetUI() {
     stop_cli_button.style.display = "none";
     stop_cli_button.removeEventListener('click', onUsbStopCliButtonClick);
 
-    device_name_span.textContent = "";
-    connection_status_span.textContent = "";
-    request_bluetooth_device_button.style.display = "inline-block";
-    usb_connect_device_button.style.display = "inline-block";
-    usb_disconnect_device_button.style.display = "none";
-    usb_services_div.style.display = "none";
+    getConnectionStateController().transition(ConnectionState.IDLE);
 
 }
 
 
 export async function readLoop() {
-    keepReading = true;
-    while ((port.readable && keepReading)) {
-        try {
-            const { value, done } = await reader.read();
-            if (done) {
-                console.log('Stream closed');
-                break;
-            }
-            streamLog(value, false);
-        } catch (error) {
-            console.error('Read error:', error);
-            break;
-        } 
-    }
-    log('\nCLI reed loop ended');
+    return serialReadLoop.start();
 }
 
 export function startReadLoop() {
-    readLoopClosed = readLoop();
+    return serialReadLoop.start();
 }
 
 export async function stopReadLoop() {
-    keepReading = false;
-    await writer.write(new TextEncoder().encode('\r\n'));
+    await serialReadLoop.stop();
 }
 
 export async function onUsbStartCliButtonClick() {
-
-    usb_services_div.style.display = "none";
-
-    try {
-        command_input.removeEventListener('keypress', onBleCliCmdKeypressEvent)
-    } catch(e) {}
-    command_input.addEventListener('keypress', onUsbCliCmdKeypressEvent);
-
-    stop_cli_button.style.display = "block";
-    try {
-        stop_cli_button.removeEventListener('click', onStopCliButtonClick)
-    } catch(e) {}
-    stop_cli_button.addEventListener('click', onUsbStopCliButtonClick);
-
-    log("\r\n".repeat(80));
-    command_input.style.display = "block";
-    command_input.focus();
-    await writer.write(new TextEncoder().encode('\r\n'));
-
-    startReadLoop();
-
-    log('CLI reed loop started');
-
+    await startUsbCliTransaction({
+        initialWrite: async () => {
+            if (!writer) throw new Error('USB serial writer is not available');
+            await writer.write(new TextEncoder().encode('\r\n'));
+        },
+        commit: () => {
+            showUsbCliControls();
+            log("\r\n".repeat(80));
+            getConnectionStateController().transition(ConnectionState.USB_CLI, {
+                deviceName: gblDevEUIHex,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
+            log('Starting CLI read loop');
+            // Start the long-running operation last so every synchronous
+            // commit step that can fail is covered by rollback first.
+            startReadLoop();
+        },
+        rollback: rollbackUsbCliStartup,
+        onRollbackError: (error) => log(`USB CLI rollback failed: ${error}`),
+    });
 }
 
 
 export async function onUsbStopCliButtonClick() {
 
     // alert('stop cli');
-    
+
+    hideUsbCliControls();
+    try {
+        await stopReadLoop();
+    } catch (error) {
+        log(`USB CLI could not stop cleanly: ${error}`);
+        await teardownUsbConnection(false).catch((teardownError) => {
+            log(`USB cleanup failed: ${teardownError}`);
+        });
+        return;
+    }
+
+    const connectionController = getConnectionStateController();
+    if (connectionController.getSnapshot().state === ConnectionState.USB_CLI && port) {
+        connectionController.transition(ConnectionState.USB_CONNECTED, {
+            deviceName: gblDevEUIHex,
+            family: gblIsAT2 ? 'AT2' : 'AT3',
+        });
+    }
+
+}
+
+function showUsbCliControls() {
+    command_input.removeEventListener('keypress', onBleCliCmdKeypressEvent);
+    command_input.addEventListener('keypress', onUsbCliCmdKeypressEvent);
+    command_input.style.display = "block";
+    command_input.focus();
+
+    stop_cli_button.removeEventListener('click', onBleStopCliButtonClick);
+    stop_cli_button.addEventListener('click', onUsbStopCliButtonClick);
+    stop_cli_button.style.display = "block";
+}
+
+function hideUsbCliControls() {
     command_input.style.display = "none";
     command_input.value = "";
     command_input.removeEventListener('keypress', onUsbCliCmdKeypressEvent);
     stop_cli_button.style.display = "none";
     stop_cli_button.removeEventListener('click', onUsbStopCliButtonClick);
-    usb_services_div.style.display = "block";
+}
 
-    await stopReadLoop();
-    
+async function rollbackUsbCliStartup() {
+    hideUsbCliControls();
+
+    const connectionController = getConnectionStateController();
+    if (connectionController.getSnapshot().state === ConnectionState.USB_CLI && port) {
+        connectionController.transition(ConnectionState.USB_CONNECTED, {
+            deviceName: gblDevEUIHex,
+            family: gblIsAT2 ? 'AT2' : 'AT3',
+        });
+    }
 }
 
 export async function onUsbCliCmdKeypressEvent(e) {
@@ -183,53 +334,61 @@ export async function onUsbCliCmdKeypressEvent(e) {
 }
 
 
-export const LOGIN_PROMPT = 'login:';
 export const LOGIN_PROMPT_REGEX = /login.*:/;
-export const STARTUP_PROMPT = 'startup>';
-export const USER_PROMPT = 'user>';
-export const SUPER_PROMPT = 'super>';
+export { LOGIN_PROMPT, STARTUP_PROMPT, USER_PROMPT, SUPER_PROMPT };
 
-export async function executeCmdGetResponse(cmd) {
+export function detectCliPrompt(response) {
+    return findCliPrompt(response)?.currentPrompt;
+}
+
+export async function executeCmdGetResponse(cmd, { requireCommandEcho = cmd.length > 0 } = {}) {
 
     await writer.write(new TextEncoder().encode(cmd + '\r\n'));
 
-    let res, current_prompt;
-    let response = '';
-    
-    while ( current_prompt == undefined ) {
+    const activeReader = reader;
+    if (!activeReader) throw new Error('USB serial reader is not available');
 
-        res = await reader.read();
+    try {
+        return await withDeviceTimeout(
+            readUntilCliPrompt(activeReader, cmd, requireCommandEcho),
+            `USB CLI response to ${cmd ? `'${cmd}'` : 'the prompt request'}`,
+        );
+    } catch (error) {
+        if (isDeviceTimeoutError(error)) await teardownUsbConnection(false);
+        throw error;
+    }
+}
+
+async function readUntilCliPrompt(activeReader, command, requireCommandEcho) {
+    let response = serialInputBuffer;
+    serialInputBuffer = '';
+
+    while (true) {
+        const framedResponse = extractCliCommandResponse(response, {
+            command,
+            requireCommandEcho,
+        });
+        if (framedResponse) {
+            serialInputBuffer = framedResponse.remainder;
+            return {
+                response: framedResponse.response,
+                current_prompt: framedResponse.currentPrompt,
+            };
+        }
+
+        const res = await activeReader.read();
         if (res.done) {
             throw Error('Read Stream is closed');
         }
         response += res.value;
-
-        if (response.includes(USER_PROMPT)) {
-            current_prompt = USER_PROMPT;
-        // } else if (response.includes(LOGIN_PROMPT)) {
-        //     current_prompt = LOGIN_PROMPT;
-        } else if (response.includes(STARTUP_PROMPT)) {
-            current_prompt = STARTUP_PROMPT;
-        } else if (response.includes(SUPER_PROMPT)) {
-            current_prompt = SUPER_PROMPT;
-
-        } else if (response.match(LOGIN_PROMPT_REGEX)) {
-            current_prompt = LOGIN_PROMPT;
-        } else {
-            current_prompt = undefined;
-        }
-
     }
-    
-    return { response, current_prompt };
-
 }
 
 export async function makeSureLoggedIn() {
-    let { response, current_prompt } = await executeCmdGetResponse('');
+    let { current_prompt } = await executeCmdGetResponse('');
     while (current_prompt == LOGIN_PROMPT) {
         const passwd = prompt("Please enter the CLI PIN code", "123");
-        ( { response, current_prompt } = await executeCmdGetResponse(passwd) );
+        ( { current_prompt } = await executeCmdGetResponse(passwd, { requireCommandEcho: false }) );
         if (current_prompt == LOGIN_PROMPT) {
             log('Invalid password');
         }
@@ -244,22 +403,13 @@ export async function makeSureLoggedIn() {
 }
 
 async function getDevEUI() {
-    const cmd = 'lora info';
-    const { response } = await executeCmdGetResponse(cmd);
-    const DevEUIIndex = response.indexOf('DevEUI:');
-
-    if (DevEUIIndex == -1) {
-        const cmd = 'net lora info driver';
-        const { response } = await executeCmdGetResponse(cmd);
-        const DevEUIIndex = response.indexOf('DevEUI:');
-        const JoinEUIIndex = response.indexOf('JoinEUI:');
-        const DevEUIString = response.slice(DevEUIIndex+7, JoinEUIIndex).replace(/[^0-9a-fA-F]/g, '').trim().toUpperCase();
-        return DevEUIString;
-    }
-
-    const JoinEUIIndex = response.indexOf('JoinEUI:');
-    const DevEUIString = response.slice(DevEUIIndex+7, JoinEUIIndex).replace(/[^0-9a-fA-F]/g, '').trim().toUpperCase();
-    return DevEUIString;
+    return readUsbDevEui(executeCmdGetResponse, {
+        onRejectedResponse: ({ command, response }) => {
+            console.warn(
+                `Rejected USB identity response for "${command}" (${response.length} characters): ${JSON.stringify(response)}`,
+            );
+        },
+    });
 }
 
 async function isAT2() {
@@ -268,4 +418,3 @@ async function isAT2() {
 
     return response.includes('AT2');
 }
-

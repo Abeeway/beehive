@@ -1,4 +1,5 @@
 /*
+Tilt payload decoding and angle conversion helpers.
 
 Example messages:
 
@@ -22,7 +23,7 @@ Example messages:
 
 
 // import * as THREE from "three";
-const { sin, cos, atan2, sqrt, PI, } = Math;
+const { sin, cos, tan, atan, atan2, sqrt, PI, } = Math;
 
 
 // ***********************************************

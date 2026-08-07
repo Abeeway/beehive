@@ -1,14 +1,24 @@
 import * as abw from './abw.js';
-import {log, streamLog, setBLESpeed, createStreamFromEvents} from './connection-mgmt.js';
+import {log, streamLog, setBLESpeed} from './ble-connection-mgmt.js';
+import { BleTiltSession } from './ble-tilt-session.js';
+import { ConnectionState, getConnectionStateController } from './connection-state.js';
+import { startTiltPolling, stopTiltPolling } from './tilt-polling.js';
+import {
+    createDelimitedResponseAccumulator,
+    formatTiltAngle,
+    parseAccelerationResponse,
+} from './tilt-response.js';
 
+// Tilt monitoring through the BLE CLI capability.
 
 // import * as THREE from "three";
-const { sin, cos, atan2, sqrt, PI, abs } = Math;
+const { atan2, sqrt, PI, abs } = Math;
 
 const CLI_PASSWD = '123';
 const ANGLE_REQ_CMD_AT2 = 'sys acc show';
 const ANGLE_REQ_CMD_AT3 = 'sys acc info';
 const LOG_OFF_CMD = 'sys log off';
+let tiltMonitoringStartInProgress = false;
 
 
 // ***********************************************
@@ -21,7 +31,6 @@ const LOG_OFF_CMD = 'sys log off';
 // -- theta: The angle between the vertical direction and the pole.
 
 const rad2Deg = 180/PI;
-const deg2Rad = PI/180;
 
 // --------------------------------------------------------
 
@@ -183,33 +192,20 @@ export const calculateTiltNXZ = (gVec) => {
 
 
 
-let cmdResBuffer = [];
+const cmdResponseAccumulator = createDelimitedResponseAccumulator('OK');
 
 function onSysAccShowCommandResponse(event) {
     
     let resTextChunk = new TextDecoder("ascii").decode(event.target.value);
-    cmdResBuffer.push(resTextChunk);
-
     streamLog(resTextChunk);
 
-    if ( !resTextChunk.includes('OK') ) { return }
-
-    const resText = cmdResBuffer.join('');
-    cmdResBuffer = [];
+    const resText = cmdResponseAccumulator.push(resTextChunk);
+    if (resText === null) { return }
 
     // console.log(resText);
 
-    const xIndex = resText.indexOf('x:');
-    const yIndex = resText.indexOf('y:');
-    const zIndex = resText.indexOf('z:');
-
-    if ( !(xIndex && yIndex && zIndex) ) { return }
-
-    const vec = {
-        x: parseInt(resText.slice(xIndex+3, yIndex-2)),
-        y: parseInt(resText.slice(yIndex+3, zIndex-2)),
-        z: parseInt(resText.slice(zIndex+3)),
-    }
+    const vec = parseAccelerationResponse(resText);
+    if (!vec) { return }
 
     let largestComponent;
     if ((abs(vec.x) > abs(vec.y))) {
@@ -245,71 +241,59 @@ function onSysAccShowCommandResponse(event) {
     let anglesHTML = '';
     switch (largestComponent) {
 
-        case 'x':
-
-            let xy = calculateTiltXY(vec);
-            xy = (xy ? xy.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let xz = calculateTiltXZ(vec);
-            xz = (xz ? xz.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'x': {
+            const xy = formatTiltAngle(calculateTiltXY(vec));
+            const xz = formatTiltAngle(calculateTiltXZ(vec));
             // const anglesX = ` X↷Y: ${xy} X↷Z: ${xz}`;
             anglesHTML = `tilt Y<sub>x</sub>: ${xy} tilt Z<sub>x</sub>: ${xz}`;
 
             break;
+        }
 
-        case 'y':
-
-            let yx = calculateTiltYX(vec);
-            yx = (yx ? yx.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let yz = calculateTiltYZ(vec);
-            yz = (yz ? yz.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'y': {
+            const yx = formatTiltAngle(calculateTiltYX(vec));
+            const yz = formatTiltAngle(calculateTiltYZ(vec));
             // const anglesY = ` Y↷X: ${yx} Y↷Z: ${yz}`;
             anglesHTML = `tilt Z<sub>y</sub>: ${yz} tilt X<sub>y</sub>: ${yx}`;
 
             break;
+        }
 
-        case 'z':
-
-            let zx = calculateTiltZX(vec);
-            zx = (zx ? zx.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let zy = calculateTiltZY(vec);
-            zy = (zy ? zy.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'z': {
+            const zx = formatTiltAngle(calculateTiltZX(vec));
+            const zy = formatTiltAngle(calculateTiltZY(vec));
             // const anglesZ = ` Z↷X: ${zx} Z↷Y: ${zy}`;
             anglesHTML = `tilt X<sub>z</sub>: ${zx} tilt Y<sub>z</sub>: ${zy}`;
 
             break;
+        }
 
-        case 'nx':
-
-            let nxy = calculateTiltNXY(vec);
-            nxy = (nxy ? nxy.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let nxz = calculateTiltNXZ(vec);
-            nxz = (nxz ? nxz.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'nx': {
+            const nxy = formatTiltAngle(calculateTiltNXY(vec));
+            const nxz = formatTiltAngle(calculateTiltNXZ(vec));
             // const anglesNX = `-X↷Y: ${nxy} -X↷Z: ${nxz}`;
             anglesHTML = `tilt Z<sub>-x</sub>: ${nxz} tilt Y<sub>-x</sub>: ${nxy}`;
 
             break;
+        }
 
-        case 'ny':
-
-            let nyx = calculateTiltNYX(vec);
-            nyx = (nyx ? nyx.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let nyz = calculateTiltNYZ(vec);
-            nyz = (nyz ? nyz.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'ny': {
+            const nyx = formatTiltAngle(calculateTiltNYX(vec));
+            const nyz = formatTiltAngle(calculateTiltNYZ(vec));
             // const anglesNY = `-Y↷X: ${nyx} -Y↷Z: ${nyz}`;
             anglesHTML = `tilt X<sub>-y</sub>: ${nyx} tilt Z<sub>-y</sub>: ${nyz}`;    
 
             break;
+        }
 
-        case 'nz':
-
-            let nzx = calculateTiltNZX(vec);
-            nzx = (nzx ? nzx.toFixed(1)+'°' : '').padEnd(7, ' ');
-            let nzy = calculateTiltNZY(vec);
-            nzy = (nzy ? nzy.toFixed(1)+'°' : '').padEnd(7, ' ');
+        case 'nz': {
+            const nzx = formatTiltAngle(calculateTiltNZX(vec));
+            const nzy = formatTiltAngle(calculateTiltNZY(vec));
             // const anglesNZ = `-Z↷X: ${nzx} -Z↷Y: ${nzy}`;
             anglesHTML = `tilt Y<sub>-z</sub>: ${nzy} tilt X<sub>-z</sub>: ${nzx}`;
 
             break;
+        }
 
     }
 
@@ -324,8 +308,37 @@ function onSysAccShowCommandResponse(event) {
 
 
 export async function onTiltMonitoringButtonClick() {
+    if (tiltMonitoringStartInProgress) {
+        log('Tilt monitoring startup is already in progress.');
+        return;
+    }
+    tiltMonitoringStartInProgress = true;
+
+    let session;
+    let cleanedUp = false;
+
+    const cleanup = async () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        cmdResponseAccumulator.reset();
+
+        if (session) await session.close();
+
+        const connectionController = getConnectionStateController();
+        if (
+            connectionController.getSnapshot().state === ConnectionState.BLE_CLI &&
+            gblDevice?.gatt?.connected
+        ) {
+            connectionController.transition(ConnectionState.BLE_CONNECTED, {
+                deviceName: gblDevEUIHex,
+                family: gblIsAT2 ? 'AT2' : 'AT3',
+            });
+        }
+    };
 
     try {
+
+        await stopTiltPolling();
 
         // if (!gblIsAT2) { log('ALERT: This function is not supported on AT3 yet!'); return; }
 
@@ -333,15 +346,23 @@ export async function onTiltMonitoringButtonClick() {
         await setBLESpeed(abw.WR_VERY_FAST_CONN);
 
         const chr_configuration = abw.services.abeeway_primary.chars.configuration.obj;
+        const chr_custom_simple_cmd = abw.services.abeeway_primary.chars.custom_simple_cmd.obj;
         const chr_custom_send_cli_cmd = abw.services.abeeway_primary.chars.custom_send_cli_cmd.obj;
         const chr_custom_rcv_serial_data = abw.services.abeeway_primary.chars.custom_rcv_serial_data.obj;
+
+        session = new BleTiltSession({
+            configurationCharacteristic: chr_configuration,
+            serialCharacteristic: chr_custom_rcv_serial_data,
+            simpleCommandCharacteristic: chr_custom_simple_cmd,
+            isAT2: gblIsAT2,
+            onSerialData: onSysAccShowCommandResponse,
+            onCleanupError: (message) => log(`> Tilt cleanup warning: ${message}`),
+        });
 
 
         log(`Starting the CLI...`);
 
-        const confEventStream = createStreamFromEvents(chr_configuration, 'characteristicvaluechanged');
-        const confEventReader = confEventStream.getReader();
-        await chr_configuration.startNotifications();
+        await session.startConfigurationNotifications();
         log(`> Configuration notifications have been started`);
 
         let res;
@@ -354,7 +375,7 @@ export async function onTiltMonitoringButtonClick() {
                 abw.WR_READ_CONF, 
                 abw.CONFIG_FLAGS,
             ));
-            res = await confEventReader.read();
+            res = await session.readConfigurationNotification();
             if ((res.value.getUint8(3) & 1<<4)==0) {
 
                 await chr_configuration.writeValueWithoutResponse(Uint8Array.of(
@@ -373,33 +394,15 @@ export async function onTiltMonitoringButtonClick() {
                 log("> BLE CLI (bit 20) is already enabled in config_flags.");
             }
 
-            // Turn on BLE CLI
-
-            await chr_configuration.writeValueWithoutResponse(Uint8Array.of(
-                abw.WR_WRITE_CONF, 
-                abw.BLE_CLI_ACTIVE,
-                0, 0, 0, 1,
-            ));
-
-            log("> BLE CLI has been turned on.");
-
-        } else {
-
-            const chr_custom_simple_cmd = abw.services.abeeway_primary.chars.custom_simple_cmd.obj;
-            await chr_custom_simple_cmd.writeValue(Uint8Array.of(abw.WR_ENABLE_BLE_CLI));
-            const res = await chr_custom_simple_cmd.readValue();
-            if (res.getUint8(0)== abw.WR_ENABLE_BLE_CLI) {
-                log(`> BLE CLI has been enabled for device ${gblDevEUIHex}`);
-            } else {
-                log(`> Failed to enable BLE CLI for device ${gblDevEUIHex}`);
-            }
-
         }
 
-        await chr_custom_rcv_serial_data.startNotifications();
-        log(`> Serial Data notifications have been started`);
+        await session.enableCli();
+        log(gblIsAT2
+            ? '> BLE CLI has been turned on.'
+            : `> BLE CLI has been enabled for device ${gblDevEUIHex}`);
 
-        chr_custom_rcv_serial_data.addEventListener('characteristicvaluechanged', onSysAccShowCommandResponse);
+        await session.startSerialNotifications();
+        log(`> Serial Data notifications have been started`);
 
         // These two lines are needed as a workaround to show the login prompt at start
         await new Promise(r => setTimeout(r, 300));
@@ -418,16 +421,28 @@ export async function onTiltMonitoringButtonClick() {
         );
 
         tilt_monitoring_modal.style.display = "block";
+        getConnectionStateController().transition(ConnectionState.BLE_CLI, {
+            deviceName: gblDevEUIHex,
+            family: gblIsAT2 ? 'AT2' : 'AT3',
+        });
         loader_div.style.display = 'none';
 
-        await chr_custom_send_cli_cmd.writeValueWithoutResponse(angleReqCmd);
-        gblGetTiltParamsInterval = setInterval( async () => {
-            await chr_custom_send_cli_cmd.writeValueWithoutResponse(angleReqCmd);
-        }, 1000);
+        await startTiltPolling({
+            request: () => chr_custom_send_cli_cmd.writeValueWithoutResponse(angleReqCmd),
+            cleanup,
+            onError: (error) => {
+                log(`Argh! Tilt monitoring stopped: ${error}`);
+                tilt_monitoring_modal.style.display = 'none';
+                loader_div.style.display = 'none';
+            },
+        });
 
     } catch(error) {
+        await stopTiltPolling().catch(() => {});
+        await cleanup();
         log('Argh! ' + error);
-        // await setBLESpeed(abw.WR_FAST_CONN);
+    } finally {
+        tiltMonitoringStartInProgress = false;
         loader_div.style.display = 'none';
     }
 
